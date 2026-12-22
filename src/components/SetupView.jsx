@@ -74,10 +74,6 @@ function bulkTextToRows(text, existingRows = []) {
     }
   });
 
-  if (newRows.length === 0) {
-    tempIdCounter++;
-    newRows.push({ id: tempIdCounter, name: '', tier: 'B', isInactive: false, pid: null });
-  }
   return newRows;
 }
 
@@ -97,17 +93,13 @@ export default function SetupView() {
   const pendingFocusRowId = useRef(null);
   const [playerRows, setPlayerRows] = useState(() => {
     if (players.length > 0) {
-      const rows = players.map(p => ({
+      return players.map(p => ({
         id: p.id,
         name: p.name,
         tier: p.tier,
         isInactive: p.isWalkout,
         pid: p.id
       }));
-      if (currentView === 'config') {
-        rows.push({ id: 999999, name: '', tier: 'B', isInactive: false, pid: null });
-      }
-      return rows;
     }
     return [
       { id: 1, name: '', tier: 'B', isInactive: false, pid: null },
@@ -312,7 +304,8 @@ export default function SetupView() {
 
   const handleSave = () => {
     const rowsToParse = sortPlayerRowsAscending(
-      inputMode === 'bulk' ? bulkTextToRows(bulkText, playerRows) : playerRows
+      (inputMode === 'bulk' ? bulkTextToRows(bulkText, playerRows) : playerRows)
+        .filter(r => r.name.trim() !== '')
     );
     setPlayerRows(rowsToParse);
     if (inputMode === 'bulk') {
@@ -514,7 +507,7 @@ export default function SetupView() {
                               e.preventDefault();
                               const nextRow = playerRows[index + 1];
                               if (nextRow) playerInputRefs.current[nextRow.id]?.focus();
-                              else addRow(true);
+                              else if (row.name.trim() !== '') addRow(true);
                             }
                           }}
                           className={clsx(

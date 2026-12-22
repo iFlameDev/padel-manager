@@ -36,6 +36,36 @@ function gcd(a, b) {
   return b === 0 ? a : gcd(b, a % b);
 }
 
+const isMatchFinished = (match) => match.score1 !== null && match.score2 !== null;
+
+const getBusyPlayerIds = (matches, excludeMatchKey = null) => new Set(
+  Object.entries(matches)
+    .filter(([key, match]) => key !== excludeMatchKey && !isMatchFinished(match))
+    .flatMap(([, match]) => [...match.t1, ...match.t2])
+    .filter((id) => id !== null)
+);
+
+const recalculatePlayerStatuses = (players, matches) => {
+  const nextPlayers = players.map((player) => (
+    player.isWalkout ? player : { ...player, status: 'rest', court: null }
+  ));
+  const playersById = new Map(nextPlayers.map((player) => [player.id, player]));
+
+  Object.values(matches).forEach((match) => {
+    if (isMatchFinished(match)) return;
+    [...match.t1, ...match.t2].forEach((id) => {
+      if (id === null) return;
+      const player = playersById.get(id);
+      if (player && !player.isWalkout) {
+        player.status = 'playing';
+        player.court = match.court;
+      }
+    });
+  });
+
+  return nextPlayers;
+};
+
 export const useTournamentStore = create((set, get) => ({
   // Navigation & UI State
   currentView: 'setup', // 'setup', 'manager', 'config'
@@ -324,7 +354,7 @@ export const useTournamentStore = create((set, get) => ({
     const playersById = new Map(newPlayersArray.map((player) => [player.id, player]));
     const nextMatches = Object.fromEntries(
       Object.entries(state.matches).map(([key, match]) => {
-        if (match.score1 !== null && match.score2 !== null) return [key, match];
+        if (isMatchFinished(match)) return [key, match];
 
         const keepAvailablePlayers = (playerIds) => playerIds.map((id) => (
           id !== null && playersById.get(id)?.isWalkout ? null : id
@@ -338,22 +368,7 @@ export const useTournamentStore = create((set, get) => ({
       })
     );
 
-    newPlayersArray.forEach((player) => {
-      if (!player.isWalkout) {
-        player.status = 'rest';
-        player.court = null;
-      }
-    });
-    Object.values(nextMatches).forEach((match) => {
-      if (match.score1 !== null && match.score2 !== null) return;
-      [...match.t1, ...match.t2].forEach((id) => {
-        const player = playersById.get(id);
-        if (player && !player.isWalkout) {
-          player.status = 'playing';
-          player.court = match.court;
-        }
-      });
-    });
+    const syncedPlayers = recalculatePlayerStatuses(newPlayersArray, nextMatches);
 
     let realTeams = (teams || []).map((t) => ({
       id: t.id,
@@ -368,7 +383,7 @@ export const useTournamentStore = create((set, get) => ({
       config: { ...state.config, ...newConfig },
       numCourts: newNumCourts,
       customCourtNames: newCourtNames,
-      players: newPlayersArray,
+      players: syncedPlayers,
       teams: realTeams,
       playerIdCounter: newPlayerId,
       matches: nextMatches,
@@ -452,20 +467,28 @@ export const useTournamentStore = create((set, get) => ({
   generateNextRound: () => {
     const state = get();
     const nextRound = state.currentRound + 1;
-    
-    let updatedPlayers = state.players.map((p) => {
-      if (!p.isWalkout) return { ...p, status: 'rest', court: null };
-      return p;
-    });
 
-    let availablePlayers = updatedPlayers.filter((p) => !p.isWalkout);
+    const busyCourtIds = new Set(
+      Object.values(state.matches)
+        .filter((match) => !isMatchFinished(match))
+        .map((match) => match.court)
+    );
+    const availableCourtIds = Array.from({ length: state.numCourts }, (_, i) => i + 1)
+      .filter((courtId) => !busyCourtIds.has(courtId));
+    if (availableCourtIds.length === 0) return;
+
+    const busyPlayerIds = getBusyPlayerIds(state.matches);
+    const availablePlayers = state.players.filter((p) => !p.isWalkout && !busyPlayerIds.has(p.id));
+    if (availablePlayers.length < 4) return;
+
     const { stats } = state.getLeaderboardStats();
+    let draftedCourts = get().draftCourts(availablePlayers, stats, availableCourtIds.length, state.teams);
+    if (draftedCourts.length === 0) return;
 
-    let draftedCourts = get().draftCourts(availablePlayers, stats, state.numCourts, state.teams);
     let nextMatches = { ...state.matches };
 
     for (let i = 0; i < draftedCourts.length; i++) {
-      let courtId = i + 1;
+      let courtId = availableCourtIds[i];
       let cMatch = draftedCourts[i];
 
       let matchKey = `r${nextRound}-c${courtId}`;
@@ -478,15 +501,9 @@ export const useTournamentStore = create((set, get) => ({
         score2: null,
         timestamp: Date.now()
       };
-
-      [...cMatch.t1, ...cMatch.t2].forEach((id) => {
-        let pIndex = updatedPlayers.findIndex((p) => p.id === id);
-        if (pIndex !== -1) {
-          updatedPlayers[pIndex].status = 'playing';
-          updatedPlayers[pIndex].court = courtId;
-        }
-      });
     }
+
+    const updatedPlayers = recalculatePlayerStatuses(state.players, nextMatches);
 
     set({
       currentRound: nextRound,
@@ -503,7 +520,7 @@ export const useTournamentStore = create((set, get) => ({
     if (!match) return;
     if (
       scoreVal !== null &&
-      (match.score1 === null || match.score2 === null) &&
+      !isMatchFinished(match) &&
       [...match.t1, ...match.t2].some((id) => (
         id === null || !state.players.some((player) => player.id === id && !player.isWalkout)
       ))
@@ -525,15 +542,19 @@ export const useTournamentStore = create((set, get) => ({
       }
     }
 
-    set({ matches: { ...state.matches, [matchKey]: newMatch } });
-    get().generateMissingMatchesAtLatestRound();
+    const nextMatches = { ...state.matches, [matchKey]: newMatch };
+    const nextPlayers = recalculatePlayerStatuses(state.players, nextMatches);
+    set({ matches: nextMatches, players: nextPlayers });
+    if (scoreVal !== null) {
+      get().generateMissingMatchesAtLatestRound();
+    }
     get().saveToHistory();
   },
 
   generateMatchForCourt: (courtId) => {
     const state = get();
     const courtMatches = Object.values(state.matches).filter((match) => match.court === courtId);
-    if (courtMatches.some((match) => match.score1 === null || match.score2 === null)) return;
+    if (courtMatches.some((match) => !isMatchFinished(match))) return;
 
     const latestRound = Math.max(
       state.currentRound,
@@ -550,12 +571,7 @@ export const useTournamentStore = create((set, get) => ({
     const matchId = `r${nextRound}-c${courtId}`;
     if (state.matches[matchId]) return;
 
-    const busyPlayerIds = new Set(
-      Object.values(state.matches)
-        .filter((match) => match.score1 === null || match.score2 === null)
-        .flatMap((match) => [...match.t1, ...match.t2])
-        .filter((id) => id !== null)
-    );
+    const busyPlayerIds = getBusyPlayerIds(state.matches);
     const availablePlayers = state.players.filter((player) => (
       !player.isWalkout && !busyPlayerIds.has(player.id)
     ));
@@ -580,13 +596,7 @@ export const useTournamentStore = create((set, get) => ({
       }
     };
 
-    const assignedPlayerIds = new Set([...cMatch.t1, ...cMatch.t2]);
-    const updatedPlayers = state.players.map((player) => (
-      assignedPlayerIds.has(player.id)
-        ? { ...player, status: 'playing', court: courtId }
-        : player
-    ));
-
+    const updatedPlayers = recalculatePlayerStatuses(state.players, nextMatches);
     const newCurrentRound = Math.max(state.currentRound, nextRound);
 
     set({ players: updatedPlayers, matches: nextMatches, currentRound: newCurrentRound });
@@ -605,24 +615,18 @@ export const useTournamentStore = create((set, get) => ({
 
     let matchesChanged = false;
     const nextMatches = { ...state.matches };
-    const nextPlayers = [...state.players];
 
     for (let courtId = 1; courtId <= state.numCourts; courtId++) {
       const matchKey = `r${latestRound}-c${courtId}`;
       if (nextMatches[matchKey]) continue;
 
       const courtHasUnfinishedMatch = Object.values(nextMatches).some((match) => (
-        match.court === courtId && (match.score1 === null || match.score2 === null)
+        match.court === courtId && !isMatchFinished(match)
       ));
       if (courtHasUnfinishedMatch) continue;
 
-      const busyPlayerIds = new Set(
-        Object.values(nextMatches)
-          .filter((match) => match.score1 === null || match.score2 === null)
-          .flatMap((match) => [...match.t1, ...match.t2])
-          .filter((id) => id !== null)
-      );
-      const availablePlayers = nextPlayers.filter((player) => (
+      const busyPlayerIds = getBusyPlayerIds(nextMatches);
+      const availablePlayers = state.players.filter((player) => (
         !player.isWalkout && !busyPlayerIds.has(player.id)
       ));
       if (availablePlayers.length < 4) continue;
@@ -641,33 +645,23 @@ export const useTournamentStore = create((set, get) => ({
         score2: null,
         timestamp: Date.now()
       };
-      const assignedPlayerIds = new Set([...draftedMatch.t1, ...draftedMatch.t2]);
-      for (let index = 0; index < nextPlayers.length; index++) {
-        if (assignedPlayerIds.has(nextPlayers[index].id)) {
-          nextPlayers[index] = {
-            ...nextPlayers[index],
-            status: 'playing',
-            court: courtId
-          };
-        }
-      }
       matchesChanged = true;
-      state = {
-        ...state,
-        matches: nextMatches,
-        players: nextPlayers
-      };
     }
 
     if (!matchesChanged) return;
-    set({ matches: nextMatches, players: nextPlayers });
+    const syncedPlayers = recalculatePlayerStatuses(state.players, nextMatches);
+    set({ matches: nextMatches, players: syncedPlayers });
     get().saveToHistory();
   },
 
   triggerNextRound: () => {
     const state = get();
     const latestMatches = {};
+    const unfinishedCourts = new Set();
     Object.values(state.matches).forEach((match) => {
+      if (!isMatchFinished(match)) {
+        unfinishedCourts.add(match.court);
+      }
       const current = latestMatches[match.court];
       if (!current || match.round > current.round) latestMatches[match.court] = match;
     });
@@ -675,17 +669,17 @@ export const useTournamentStore = create((set, get) => ({
     const activeCourts = Object.keys(latestMatches)
       .map(Number)
       .filter((court) => court <= state.numCourts);
-    const readyCourts = activeCourts.filter((court) => {
-      const match = latestMatches[court];
-      return match.score1 !== null && match.score2 !== null;
-    });
-    const hasUnfinishedRemovedCourt = Object.entries(latestMatches).some(([court, match]) => (
-      Number(court) > state.numCourts && (match.score1 === null || match.score2 === null)
+    const readyCourts = activeCourts.filter((court) => (
+      !unfinishedCourts.has(court) && isMatchFinished(latestMatches[court])
     ));
-    const allReady = !hasUnfinishedRemovedCourt && activeCourts.every((court) => {
-      const match = latestMatches[court];
-      return match.score1 !== null && match.score2 !== null;
-    });
+    const hasUnfinishedRemovedCourt = [...unfinishedCourts].some((court) => court > state.numCourts);
+    const allConfiguredCourtsPlayed = activeCourts.length === state.numCourts;
+    const allReady = (
+      allConfiguredCourtsPlayed &&
+      !hasUnfinishedRemovedCourt &&
+      unfinishedCourts.size === 0 &&
+      activeCourts.every((court) => isMatchFinished(latestMatches[court]))
+    );
 
     if (readyCourts.length === 0) return;
 
@@ -780,24 +774,7 @@ export const useTournamentStore = create((set, get) => ({
     });
 
     // Recalculate player statuses
-    let nextPlayers = state.players.map((p) => {
-      if (!p.isWalkout) return { ...p, status: 'rest', court: null };
-      return p;
-    });
-
-    Object.values(nextMatches).forEach((rm) => {
-      if (rm.score1 === null || rm.score2 === null) {
-        [...rm.t1, ...rm.t2].forEach((id) => {
-          if (id !== null) {
-            let pIndex = nextPlayers.findIndex((x) => x.id === id);
-            if (pIndex !== -1) {
-              nextPlayers[pIndex].status = 'playing';
-              nextPlayers[pIndex].court = rm.court;
-            }
-          }
-        });
-      }
-    });
+    const nextPlayers = recalculatePlayerStatuses(state.players, nextMatches);
 
     set({ matches: nextMatches, players: nextPlayers });
     get().saveToHistory();
@@ -810,7 +787,7 @@ export const useTournamentStore = create((set, get) => ({
     if (!currentMatch) return false;
 
     // Cannot shuffle already scored match
-    if (currentMatch.score1 !== null && currentMatch.score2 !== null) {
+    if (isMatchFinished(currentMatch)) {
       return false;
     }
 
@@ -820,9 +797,7 @@ export const useTournamentStore = create((set, get) => ({
     const { stats } = state.getLeaderboardStats();
 
     // Past matches for partner repeat count
-    const sortedFinishedMatches = Object.values(state.matches).filter(
-      (m) => m.score1 !== null && m.score2 !== null
-    );
+    const sortedFinishedMatches = Object.values(state.matches).filter(isMatchFinished);
 
     const getPartnerRepeatCount = (id1, id2) => {
       if (!id1 || !id2) return 0;
@@ -835,6 +810,14 @@ export const useTournamentStore = create((set, get) => ({
       return count;
     };
 
+    // Identify players busy in unfinished matches from OTHER rounds
+    const busyOtherRoundPlayerIds = new Set(
+      Object.entries(state.matches)
+        .filter(([key, m]) => key !== matchKey && m.round !== currentMatch.round && !isMatchFinished(m))
+        .flatMap(([, m]) => [...m.t1, ...m.t2])
+        .filter((id) => id !== null)
+    );
+
     // Identify players on other courts in the same round
     const otherMatchesInRound = Object.values(state.matches).filter(
       (m) => m.round === currentMatch.round && m.court !== currentMatch.court
@@ -843,7 +826,7 @@ export const useTournamentStore = create((set, get) => ({
     const scoredOtherPlayerIds = new Set();
     const unscoredOtherMatches = [];
     otherMatchesInRound.forEach((m) => {
-      if (m.score1 !== null && m.score2 !== null) {
+      if (isMatchFinished(m)) {
         m.t1.forEach((id) => id && scoredOtherPlayerIds.add(id));
         m.t2.forEach((id) => id && scoredOtherPlayerIds.add(id));
       } else {
@@ -860,12 +843,13 @@ export const useTournamentStore = create((set, get) => ({
     // Current players on this court
     const currentCourtPlayerIds = [...currentMatch.t1, ...currentMatch.t2].filter(Boolean);
 
-    // Resting players in this round
+    // Resting players (exclude current court, same-round courts, and unfinished matches in other rounds)
     const restingPlayers = activePlayers.filter(
       (p) =>
         !currentCourtPlayerIds.includes(p.id) &&
         !scoredOtherPlayerIds.has(p.id) &&
-        !unscoredOtherPlayerIds.has(p.id)
+        !unscoredOtherPlayerIds.has(p.id) &&
+        !busyOtherRoundPlayerIds.has(p.id)
     );
 
     // Primary pool: current players on this court + resting players
@@ -875,11 +859,13 @@ export const useTournamentStore = create((set, get) => ({
         restingPlayers.some((rp) => rp.id === p.id)
     );
 
-    // Extended pool: also include players from unscored other courts if resting players = 0
+    // Extended pool: also include players from unscored other courts in the same round if resting players = 0
     let extendedPlayerPool = [...candidatePlayerPool];
     if (restingPlayers.length === 0 && unscoredOtherMatches.length > 0) {
-      const unscoredOtherPlayers = activePlayers.filter((p) =>
-        unscoredOtherPlayerIds.has(p.id)
+      const unscoredOtherPlayers = activePlayers.filter(
+        (p) =>
+          unscoredOtherPlayerIds.has(p.id) &&
+          !busyOtherRoundPlayerIds.has(p.id)
       );
       extendedPlayerPool.push(...unscoredOtherPlayers);
     }
@@ -1167,24 +1153,7 @@ export const useTournamentStore = create((set, get) => ({
       });
     }
 
-    let nextPlayers = state.players.map((p) => {
-      if (!p.isWalkout) return { ...p, status: 'rest', court: null };
-      return p;
-    });
-
-    Object.values(nextMatches).forEach((rm) => {
-      if (rm.score1 === null || rm.score2 === null) {
-        [...rm.t1, ...rm.t2].forEach((id) => {
-          if (id !== null) {
-            let pIndex = nextPlayers.findIndex((x) => x.id === id);
-            if (pIndex !== -1) {
-              nextPlayers[pIndex].status = 'playing';
-              nextPlayers[pIndex].court = rm.court;
-            }
-          }
-        });
-      }
-    });
+    const nextPlayers = recalculatePlayerStatuses(state.players, nextMatches);
 
     set({ matches: nextMatches, players: nextPlayers });
     get().saveToHistory();
